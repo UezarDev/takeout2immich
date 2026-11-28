@@ -1,5 +1,6 @@
 """Tests: build small synthetic Takeout zips, prep them, and upload to a fake Immich server."""
 import contextlib
+import importlib.util
 import io
 import json
 import shutil
@@ -108,6 +109,30 @@ class VisualDuplicates(unittest.TestCase):
         server.stop()
         self.assertEqual(server.writes, [('/api/stacks', {'assetIds': ['x', 'y']})])
 
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Pillow not installed')
+    def test_verify_drops_pairs_whose_thumbnails_differ(self):
+        from PIL import Image
+
+        def png(draw):
+            img = Image.new('L', (96, 128))
+            img.putdata([draw(x, y) for y in range(128) for x in range(96)])
+            buf = io.BytesIO()
+            img.save(buf, 'PNG')
+            return buf.getvalue()
+        gradient = png(lambda x, y: (x * 2 + y) % 256)
+        th = fake_thumbhash(self.A)
+        server = FakeImmich(search=[asset('x', 'a.jpg', th, size=3), asset('y', 'a+1.jpg', th, size=2),
+                                    asset('z', 'a(1).jpg', th, size=1)],
+                            thumbs={'x': gradient, 'y': gradient,
+                                    'z': png(lambda x, y: 255 * ((x // 12 + y // 12) % 2))})
+        report = Path(self.tmp_key()).with_name('report.json')
+        with contextlib.redirect_stdout(io.StringIO()):
+            t2i.main(['dupes', '--server', server.url, '--key-file', str(report.with_name('key')),
+                      '--verify', '--report', str(report)])
+        server.stop()
+        groups = json.loads(report.read_text('utf-8'))
+        self.assertEqual([[x['id'] for x in g['assets']] for g in groups], [['x', 'y']])
+
     def tmp_key(self):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
@@ -187,9 +212,9 @@ class Pipeline(unittest.TestCase):
 
 
 class FakeImmich:
-    def __init__(self, search=()):
+    def __init__(self, search=(), thumbs=None):
         self.uploads, self.albums, self.writes = [], {}, []
-        self.search = list(search)
+        self.search, self.thumbs = list(search), thumbs or {}
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -205,6 +230,13 @@ class FakeImmich:
                 self.wfile.write(body)
 
             def do_GET(self):
+                if '/thumbnail' in self.path:
+                    body = outer.thumbs[self.path.split('/')[3]]
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 self.reply({'name': 'tester'} if self.path == '/api/users/me' else [])
 
             def do_POST(self):

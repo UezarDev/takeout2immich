@@ -120,13 +120,21 @@ taken second, the same media type and the same aspect ratio.
 # read-only: count the groups and write them to a JSON report
 python3 takeout2immich.py dupes --server http://localhost:2283 --key-file ~/immich.key --report dupes.json
 
+# recommended: confirm every pair on Immich's real thumbnails (needs: pip install pillow)
+python3 takeout2immich.py dupes --server http://localhost:2283 --key-file ~/immich.key --verify --report dupes.json
+
 # stack each group in Immich, best copy (most pixels, then most bytes) on top; nothing is deleted
-python3 takeout2immich.py dupes --server http://localhost:2283 --key-file ~/immich.key --stack
+python3 takeout2immich.py dupes --server http://localhost:2283 --key-file ~/immich.key --verify --stack
 ```
 
-The read-only run needs an API key with `asset.read`; `--stack` also needs `stack.create`. Check a sample of
-the report before stacking: burst shots and scanned document pages taken in the same second can look alike
-at thumbhash size. `--max-dist` (default 6 of 64 bits) sets how alike two thumbhashes must be.
+Without `--verify` the run downloads nothing and takes a few minutes for 50,000 assets, but thumbhashes are
+tiny (about 30 x 30 pixels), so consecutive shots, burst frames and scanned pages can pass for one photo.
+`--verify` widens the thumbhash filter (`--max-dist` 20 instead of 6, so edited copies are caught too) and
+then keeps a pair only when the real thumbnails also match: pHash within 6 bits for copies with the same base
+name, within 3 bits when the names differ. On a 48,000-asset library it downloaded about 26,000 thumbnails.
+
+The read-only run needs an API key with `asset.read` (and `asset.view` for `--verify`); `--stack` also needs
+`stack.create`. Check a sample of the report before stacking.
 
 ## Good to know
 
