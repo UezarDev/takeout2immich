@@ -107,12 +107,34 @@ python3 takeout2immich.py fixup /path/to/import --server http://localhost:2283 -
 
 If it reports items that have not been extracted yet, run it again later.
 
+### 4. Visual duplicates (optional)
+
+Two Takeouts of the same library often hold the same photo twice with different bytes: one copy in original
+quality and one re-compressed by Google's storage saver, a resized copy, or an `-edited` / `-editada` copy
+next to its original. Their SHA-1s differ, so `prep` keeps both. `dupes` finds them in Immich without machine
+learning: it decodes the luminance of each asset's thumbhash (already in the search results, so no image is
+downloaded), takes a 64-bit difference hash, and compares assets that share a base file name or the same
+taken second, the same media type and the same aspect ratio.
+
+```bash
+# read-only: count the groups and write them to a JSON report
+python3 takeout2immich.py dupes --server http://localhost:2283 --key-file ~/immich.key --report dupes.json
+
+# stack each group in Immich, best copy (most pixels, then most bytes) on top; nothing is deleted
+python3 takeout2immich.py dupes --server http://localhost:2283 --key-file ~/immich.key --stack
+```
+
+The read-only run needs an API key with `asset.read`; `--stack` also needs `stack.create`. Check a sample of
+the report before stacking: burst shots and scanned document pages taken in the same second can look alike
+at thumbhash size. `--max-dist` (default 6 of 64 bits) sets how alike two thumbhashes must be.
+
 ## Good to know
 
 - **Locked Folder:** you need your Immich PIN code to see those items. Set one under *Account Settings*.
   Immich keeps locked items out of albums, so takeout2immich does too.
-- **Duplicates** means byte-identical files. A re-compressed copy of the same photo counts as a different
-  file. Immich's own *Utilities → Duplicates* view can find those afterwards.
+- **Duplicates** in `prep` means byte-identical files. A re-compressed, resized or edited copy of the same
+  photo counts as a different file. Run `dupes` (below) after the upload to find those, or use Immich's own
+  *Utilities → Duplicates* view, which needs machine learning (smart search) turned on.
 - **Storage quota:** check that the account's quota fits the total that `status` prints before you upload.
 - **Privacy:** the API key is passed to `curl` through stdin, so it never appears in the process list.
   `manifest.json` and `state.json` hold file names and GPS positions, so keep the import folder private.
