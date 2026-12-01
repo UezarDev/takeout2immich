@@ -38,8 +38,8 @@ class SidecarNames(unittest.TestCase):
 
     def test_edited_shares_original(self):
         js = {'a.jpg.supplemental-metadata.json': {'title': 'a.jpg', 'photoTakenTime': {'timestamp': '1'}}}
-        got = t2i.match_sidecars(['a.jpg', 'a-edited.jpg'], js)
-        self.assertEqual(set(got), {'a.jpg', 'a-edited.jpg'})
+        got = t2i.match_sidecars(['a.jpg', 'a-edited.jpg', 'a-editado.jpg', 'a-editada.jpg'], js)
+        self.assertEqual(set(got), {'a.jpg', 'a-edited.jpg', 'a-editado.jpg', 'a-editada.jpg'})
 
 
 class Pipeline(unittest.TestCase):

@@ -52,7 +52,7 @@ LOCKED_DIRS = {'locked folder', 'carpeta bloqueada'}
 TRASH_DIRS = {'trash', 'bin', 'papelera'}
 ALBUM_META = {'metadata.json', 'metadatos.json'}
 SIDECAR = re.compile(r'^(?P<base>.+?)\.(?P<tag>s[a-z-]*)(?P<n>\(\d+\))?\.json$', re.I)
-EDITED = re.compile(r'-(edited|editado)$', re.I)
+EDITED = re.compile(r'-(edited|editado|editada)$', re.I)
 ILLEGAL = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 RANK = {'locked': 3, 'normal': 2, 'trash': 1}
 
