@@ -23,6 +23,12 @@ Two stages, so the heavy sorting can happen wherever the zips are and the upload
           After Immich has finished extracting metadata: adds Google's GPS where the file has none, and
           Google's description where Immich has none.
 
+  dupes   --server URL (--key-file FILE | env IMMICH_API_KEY) [--verify] [--report FILE] [--stack]
+          Finds assets that look the same but are not byte-identical (re-compressed, resized, edited copies)
+          from the thumbhashes Immich already has; --verify confirms each pair on the real thumbnails
+          (needs Pillow). Read-only unless --stack, which stacks each group with the best copy on top.
+          Never deletes.
+
   status  DIR
           Counts from the manifest and the upload state.
 
@@ -43,7 +49,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 MEDIA_EXT = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.heif', '.avif', '.bmp', '.tif', '.tiff',
              '.cr2', '.cr3', '.dng', '.nef', '.arw', '.orf', '.rw2', '.raf',
@@ -290,6 +296,11 @@ class Immich:
             raise RuntimeError(f'{method} {path}: HTTP {err.code} {err.read()[:300]!r}') from None
         return json.loads(raw) if raw else None
 
+    def raw(self, path):
+        req = urllib.request.Request(self.base + path, headers={'x-api-key': self.key})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.read()
+
     def upload(self, path, e, visibility):
         taken = iso(e.get('taken', e['zip_mtime']))
         # the API key reaches curl through a config on stdin, so it never appears in the process list
@@ -446,6 +457,219 @@ def cmd_fixup(a):
     log(f'fixup: {fixed} assets updated, {pending} not extracted yet' + (' (run fixup again later)' if pending else ''))
 
 
+# ---------------------------------------------------------------- visual duplicates
+
+def thumbhash_luma(b64, n=16):
+    """n x n luminance grid rebuilt from an Immich thumbhash (the low-frequency DCT it stores).
+
+    Only the luminance channel is decoded: that is enough for a perceptual hash and keeps this tiny."""
+    import base64
+    import math
+    h = base64.b64decode(b64)
+    h24, h16 = h[0] | h[1] << 8 | h[2] << 16, h[3] | h[4] << 8
+    l_dc, l_scale, alpha, landscape = (h24 & 63) / 63, ((h24 >> 18) & 31) / 31, h24 >> 23, h16 >> 15
+    lx = max(3, (5 if alpha else 7) if landscape else h16 & 7)
+    ly = max(3, h16 & 7 if landscape else (5 if alpha else 7))
+    start, coefs, i = 6 if alpha else 5, [], 0
+    for cy in range(ly):
+        cx = 0 if cy else 1
+        while cx * ly < lx * (ly - cy):
+            coefs.append((cx, cy, (((h[start + (i >> 1)] >> ((i & 1) << 2)) & 15) / 7.5 - 1) * l_scale))
+            i += 1
+            cx += 1
+    cos = [[math.cos(math.pi / n * (p + .5) * c) for c in range(max(lx, ly))] for p in range(n)]
+    return [l_dc + sum(v * cos[x][cx] * cos[y][cy] * 2 for cx, cy, v in coefs) for y in range(n) for x in range(n)]
+
+
+def dhash(grid, n=16, bits=8):
+    """64-bit difference hash of an n x n grid: is each sample brighter than its right neighbour?"""
+    v = 0
+    for y in range(bits):
+        row = int((y + .5) * n / bits) * n
+        cells = [grid[row + int((x + .5) * n / (bits + 1))] for x in range(bits + 1)]
+        for x in range(bits):
+            v = v << 1 | (cells[x] > cells[x + 1])
+    return v
+
+
+EDIT_SUFFIX = re.compile(r'(-(edited|editado|editada))?(\(\d+\)|\+\d+|~[0-9a-f]{8})?$', re.I)
+
+
+def base_name(name):
+    """'IMG_1(1)-editada.jpg', 'IMG_1+1.jpg', 'img_1.JPG' -> 'img_1': the name Google and Immich started from."""
+    stem = os.path.splitext(name)[0]
+    for _ in range(2):  # the counter and the edit suffix come in either order
+        stem = EDIT_SUFFIX.sub('', stem)
+    return stem.lower()
+
+
+def aspect(a):
+    w, h = a.get('width') or 0, a.get('height') or 0
+    return max(w, h) / min(w, h) if w and h else None
+
+
+def find_visual_duplicates(assets, max_dist=6, verify=None):
+    """Groups of assets that look the same although their bytes differ (re-compressed, resized, edited).
+
+    Candidates share a base file name or the same taken second, and the same media type. A pair joins a group
+    when the dHash of their thumbhashes differs in at most max_dist of 64 bits and their aspect ratios agree,
+    and, if verify is given, verify(pairs) keeps it (see ThumbnailCheck).
+    Returns a list of groups (lists of assets), each sorted best first."""
+    usable = [a for a in assets if a.get('thumbhash') and a.get('visibility') != 'hidden']
+    for a in usable:
+        a['_dhash'] = dhash(thumbhash_luma(a['thumbhash']))
+    blocks = {}
+    for a in usable:
+        blocks.setdefault(('name', a['type'], base_name(a['originalFileName'])), []).append(a)
+        blocks.setdefault(('time', a['type'], a.get('localDateTime')), []).append(a)
+    parent = {a['id']: a['id'] for a in usable}
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    pairs = {}
+    for members in blocks.values():
+        if not 1 < len(members) <= 50:  # huge blocks are burst/bulk-import timestamps, not one photo
+            continue
+        for i, x in enumerate(members):
+            for y in members[i + 1:]:
+                ax, ay = aspect(x), aspect(y)
+                if ax and ay and abs(ax - ay) > 0.03 * ax:
+                    continue
+                limit = max_dist
+                if not verify and base_name(x['originalFileName']) != base_name(y['originalFileName']):
+                    limit //= 2  # different names, same second: often consecutive shots, so be stricter
+                if bin(x['_dhash'] ^ y['_dhash']).count('1') <= limit:
+                    pairs[tuple(sorted((x['id'], y['id'])))] = (x, y)
+    for x, y in (verify(list(pairs.values())) if verify else pairs.values()):
+        parent[root(x['id'])] = root(y['id'])
+    groups = {}
+    for a in usable:
+        groups.setdefault(root(a['id']), []).append(a)
+    return [sorted(g, key=rank_key) for g in groups.values() if len(g) > 1]
+
+
+def rank_key(a):
+    """Best copy first: most pixels, then most bytes (least compressed), then a real taken date."""
+    exif = a.get('exifInfo') or {}
+    return (-(a.get('width') or 0) * (a.get('height') or 0), -(exif.get('fileSizeInByte') or 0),
+            not exif.get('dateTimeOriginal'), a['originalFileName'])
+
+
+def duplicate_kind(group):
+    names = [a['originalFileName'] for a in group]
+    if any(re.search(r'-(edited|editado|editada)\b', n, re.I) for n in names):
+        return 'edited'
+    if len({(a.get('width'), a.get('height')) for a in group}) > 1:
+        return 'resized'
+    return 'recompressed'
+
+
+class ThumbnailCheck:
+    """Second pass for `dupes --verify`: keeps a candidate pair only if Immich's real thumbnails agree.
+
+    Downloads each candidate's small thumbnail once and compares a 64-bit pHash (DCT of a 32x32 grey image)
+    and a 64-bit dHash. Pairs with the same base file name (a copy or an edit of one photo) may differ in up
+    to max_phash bits; pairs with different names must be closer, because consecutive shots of the same scene
+    otherwise pass. Thresholds were tuned by eye on a 48,000-asset library. Needs Pillow (pip install
+    pillow), because the standard library cannot decode JPEG or WebP."""
+
+    def __init__(self, im, max_phash=6, max_phash_other_name=3, workers=8):
+        from PIL import Image  # noqa: F401  (fail early with a clear message if Pillow is missing)
+        self.im, self.workers = im, workers
+        self.max_phash, self.max_phash_other_name = max_phash, max_phash_other_name
+
+    @staticmethod
+    def hashes(data):
+        import io
+        import math
+        from PIL import Image
+        img = Image.open(io.BytesIO(data)).convert('L')
+        g = img.resize((32, 32), Image.LANCZOS).tobytes()
+        c = [[math.cos(math.pi * (2 * j + 1) * i / 64) for j in range(32)] for i in range(8)]
+        rows = [[sum(c[u][x] * g[y * 32 + x] for x in range(32)) for u in range(8)] for y in range(32)]
+        dct = [sum(c[v][y] * rows[y][u] for y in range(32)) for v in range(8) for u in range(8)]
+        med = sorted(dct[1:])[31]
+        p = int(''.join('1' if v > med else '0' for v in dct), 2)
+        s = img.resize((9, 8), Image.LANCZOS).tobytes()
+        d = int(''.join('1' if s[y * 9 + x] > s[y * 9 + x + 1] else '0' for y in range(8) for x in range(8)), 2)
+        return p, d
+
+    def fetch(self, asset_id):
+        try:
+            return self.hashes(self.im.raw(f'/assets/{asset_id}/thumbnail?size=thumbnail'))
+        except Exception as err:  # a missing or broken thumbnail just fails the check
+            log(f'note: no thumbnail for {asset_id}: {err}')
+            return None
+
+    def __call__(self, pairs):
+        from concurrent.futures import ThreadPoolExecutor
+        ids = sorted({a['id'] for pair in pairs for a in pair})
+        log(f'verifying {len(pairs)} candidate pairs: downloading {len(ids)} thumbnails')
+        with ThreadPoolExecutor(self.workers) as ex:
+            got = dict(zip(ids, ex.map(self.fetch, ids)))
+        keep = []
+        for x, y in pairs:
+            hx, hy = got[x['id']], got[y['id']]
+            same = base_name(x['originalFileName']) == base_name(y['originalFileName'])
+            limit = self.max_phash if same else self.max_phash_other_name
+            if hx and hy and bin(hx[0] ^ hy[0]).count('1') <= limit and bin(hx[1] ^ hy[1]).count('1') <= 2 * limit:
+                keep.append((x, y))
+        return keep
+
+
+def all_assets(im):
+    out = []
+    for vis in ('timeline', 'archive'):
+        page = 1
+        while page:
+            r = im.call('POST', '/search/metadata', {'size': 1000, 'page': page, 'withExif': True,
+                                                     'visibility': vis})['assets']
+            out += r['items']
+            page = int(r['nextPage']) if r.get('nextPage') else None
+    return out
+
+
+def cmd_dupes(a):
+    im = client(a)
+    assets = all_assets(im)
+    if a.verify:
+        try:
+            verify = ThumbnailCheck(im)
+        except ImportError:
+            sys.exit('--verify needs Pillow: pip install pillow')
+    else:
+        verify = None
+    max_dist = a.max_dist if a.max_dist is not None else 20 if verify else 6
+    groups = find_visual_duplicates(assets, max_dist, verify)
+    report, kinds = [], {}
+    for g in groups:
+        kind = duplicate_kind(g)
+        kinds[kind] = kinds.get(kind, 0) + 1
+        stacks = {(x.get('stack') or {}).get('id') for x in g}
+        report.append({'kind': kind, 'stacked': len(stacks) == 1 and None not in stacks,
+                       'assets': [{'id': x['id'], 'name': x['originalFileName'], 'width': x.get('width'),
+                                   'height': x.get('height'), 'bytes': (x.get('exifInfo') or {}).get('fileSizeInByte'),
+                                   'taken': x.get('localDateTime')} for x in g]})
+    extra = sum(len(g) - 1 for g in groups)
+    log(f'{len(assets)} assets read, {len(groups)} groups of visual duplicates ({extra} extra copies): '
+        + ', '.join(f'{k} {v}' for k, v in sorted(kinds.items())))
+    if a.report:
+        save_json(Path(a.report), report)
+        log(f'report written to {a.report}')
+    if not a.stack:
+        log('read-only run: nothing was changed (pass --stack to stack each group, best copy on top)')
+        return
+    todo = [r for r in report if not r['stacked']]
+    for k, r in enumerate(todo, 1):
+        im.call('POST', '/stacks', {'assetIds': [x['id'] for x in r['assets']]})
+        if k % 200 == 0:
+            log(f'{k}/{len(todo)} stacked')
+    log(f'stacked {len(todo)} groups; nothing was deleted')
+
+
 def print_status(out):
     manifest = load_json(out / 'manifest.json', None)
     if manifest is None:
@@ -492,6 +716,14 @@ def main(argv=None):
         if name == 'upload':
             s.add_argument('--dry-run', action='store_true')
             s.add_argument('--limit', type=int, default=0, help='trial: upload only a small mixed sample')
+    s = sub.add_parser('dupes', help='find photos that look the same but are not byte-identical, and stack them')
+    s.add_argument('--server', default='http://localhost:2283', help='Immich URL (default %(default)s)')
+    s.add_argument('--key-file', help='file holding an Immich API key (or set IMMICH_API_KEY)')
+    s.add_argument('--max-dist', type=int, help='max differing thumbhash bits of 64 (default 6, or 20 with --verify)')
+    s.add_argument('--verify', action='store_true',
+                   help='confirm each pair on the real thumbnails (needs Pillow): fewer misses and false matches')
+    s.add_argument('--report', help='write the groups found to this JSON file')
+    s.add_argument('--stack', action='store_true', help='stack each group in Immich (never deletes anything)')
     s = sub.add_parser('status', help='show counts for a prepared folder')
     s.add_argument('dir')
     a = p.parse_args(argv)
@@ -501,6 +733,8 @@ def main(argv=None):
         cmd_upload(a)
     elif a.cmd == 'fixup':
         cmd_fixup(a)
+    elif a.cmd == 'dupes':
+        cmd_dupes(a)
     else:
         print_status(Path(a.dir))
 

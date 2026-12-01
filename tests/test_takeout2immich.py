@@ -1,5 +1,6 @@
 """Tests: build small synthetic Takeout zips, prep them, and upload to a fake Immich server."""
 import contextlib
+import importlib.util
 import io
 import json
 import shutil
@@ -40,6 +41,103 @@ class SidecarNames(unittest.TestCase):
         js = {'a.jpg.supplemental-metadata.json': {'title': 'a.jpg', 'photoTakenTime': {'timestamp': '1'}}}
         got = t2i.match_sidecars(['a.jpg', 'a-edited.jpg', 'a-editado.jpg', 'a-editada.jpg'], js)
         self.assertEqual(set(got), {'a.jpg', 'a-edited.jpg', 'a-editado.jpg', 'a-editada.jpg'})
+
+
+def fake_thumbhash(nibbles, l_dc=32, l_scale=20, lx=5):
+    """A portrait, opaque thumbhash with the given AC nibbles (0-15), enough to drive the luminance decoder."""
+    import base64
+    h24 = l_dc | 31 << 6 | 31 << 12 | l_scale << 18
+    h16 = lx | 32 << 3 | 32 << 9
+    data = [h24 & 255, h24 >> 8 & 255, h24 >> 16, h16 & 255, h16 >> 8]
+    nib = list(nibbles) + [7] * (80 - len(nibbles))
+    data += [nib[i] | nib[i + 1] << 4 for i in range(0, len(nib), 2)]
+    return base64.b64encode(bytes(data)).decode()
+
+
+def asset(i, name, th, w=3000, h=4000, size=5_000_000, taken='2025-01-24T20:07:34.000Z', kind='IMAGE', **extra):
+    a = {'id': i, 'originalFileName': name, 'thumbhash': th, 'width': w, 'height': h, 'type': kind,
+         'localDateTime': taken, 'visibility': 'timeline', 'exifInfo': {'fileSizeInByte': size}}
+    a.update(extra)
+    return a
+
+
+class VisualDuplicates(unittest.TestCase):
+    A = [3, 12, 1, 14, 5, 9, 0, 15, 2, 11, 6, 13, 4, 10, 8, 1, 15, 3, 12, 0]
+    B = [12, 3, 14, 1, 9, 5, 15, 0, 11, 2, 13, 6, 10, 4, 1, 8, 3, 15, 0, 12]
+
+    def test_base_name(self):
+        for n in ('IMG_1.jpg', 'IMG_1+1.jpg', 'img_1(1).JPG', 'IMG_1-editada.jpg', 'IMG_1(2)-edited.jpg',
+                  'IMG_1~1a2b3c4d.jpg'):
+            self.assertEqual(t2i.base_name(n), 'img_1', n)
+
+    def test_hash_distance(self):
+        d = lambda x, y: bin(t2i.dhash(t2i.thumbhash_luma(fake_thumbhash(x)))
+                             ^ t2i.dhash(t2i.thumbhash_luma(fake_thumbhash(y)))).count('1')
+        near = list(self.A)
+        near[19] = 1  # one high-frequency coefficient one step off: a re-compressed copy
+        self.assertEqual(d(self.A, self.A), 0)
+        self.assertLessEqual(d(self.A, near), 6)
+        self.assertGreater(d(self.A, self.B), 12)
+
+    def test_groups(self):
+        a, b = fake_thumbhash(self.A), fake_thumbhash(self.B)
+        assets = [
+            asset('orig', '20250124_200734.jpg', a, size=6_700_000),
+            asset('copy', '20250124_200734+1.jpg', a, size=4_600_000),          # same photo, re-compressed
+            asset('other', '20250124_200735.jpg', b, taken='2025-01-24T20:07:35.000Z'),  # different photo
+            asset('burst', '20250124_200734(1).jpg', b),                         # same name, different look
+            asset('small', 'IMG-20140214-WA0013.jpg', a, w=450, h=600, taken='2014-02-14T10:00:00.000Z'),
+            asset('big', 'IMG-20140214-WA0013-editada.jpg', a, w=900, h=1200, taken='2026-11-24T09:37:56.000Z'),
+            asset('wide', 'IMG-20140214-WA0013(1).jpg', a, w=1200, h=600),      # other aspect ratio
+            asset('live', 'x.mov', a, kind='VIDEO', visibility='hidden'),
+        ]
+        groups = {tuple(x['id'] for x in g): t2i.duplicate_kind(g) for g in t2i.find_visual_duplicates(assets)}
+        self.assertEqual(groups, {('orig', 'copy'): 'recompressed', ('big', 'small'): 'edited'})
+
+    def test_dupes_is_read_only_by_default(self):
+        th = fake_thumbhash(self.A)
+        server = FakeImmich(search=[asset('x', 'a.jpg', th, size=2), asset('y', 'a+1.jpg', th, size=1)])
+        key = self.tmp_key()
+        report = Path(key).with_name('report.json')
+        with contextlib.redirect_stdout(io.StringIO()):
+            t2i.main(['dupes', '--server', server.url, '--key-file', key, '--report', str(report)])
+        self.assertEqual(server.writes, [])
+        groups = json.loads(report.read_text('utf-8'))
+        self.assertEqual([[x['id'] for x in g['assets']] for g in groups], [['x', 'y']])
+        with contextlib.redirect_stdout(io.StringIO()):
+            t2i.main(['dupes', '--server', server.url, '--key-file', key, '--stack'])
+        server.stop()
+        self.assertEqual(server.writes, [('/api/stacks', {'assetIds': ['x', 'y']})])
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Pillow not installed')
+    def test_verify_drops_pairs_whose_thumbnails_differ(self):
+        from PIL import Image
+
+        def png(draw):
+            img = Image.new('L', (96, 128))
+            img.putdata([draw(x, y) for y in range(128) for x in range(96)])
+            buf = io.BytesIO()
+            img.save(buf, 'PNG')
+            return buf.getvalue()
+        gradient = png(lambda x, y: (x * 2 + y) % 256)
+        th = fake_thumbhash(self.A)
+        server = FakeImmich(search=[asset('x', 'a.jpg', th, size=3), asset('y', 'a+1.jpg', th, size=2),
+                                    asset('z', 'a(1).jpg', th, size=1)],
+                            thumbs={'x': gradient, 'y': gradient,
+                                    'z': png(lambda x, y: 255 * ((x // 12 + y // 12) % 2))})
+        report = Path(self.tmp_key()).with_name('report.json')
+        with contextlib.redirect_stdout(io.StringIO()):
+            t2i.main(['dupes', '--server', server.url, '--key-file', str(report.with_name('key')),
+                      '--verify', '--report', str(report)])
+        server.stop()
+        groups = json.loads(report.read_text('utf-8'))
+        self.assertEqual([[x['id'] for x in g['assets']] for g in groups], [['x', 'y']])
+
+    def tmp_key(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / 'key').write_text('test-key')
+        return str(d / 'key')
 
 
 class Pipeline(unittest.TestCase):
@@ -114,8 +212,9 @@ class Pipeline(unittest.TestCase):
 
 
 class FakeImmich:
-    def __init__(self):
-        self.uploads, self.albums = [], {}
+    def __init__(self, search=(), thumbs=None):
+        self.uploads, self.albums, self.writes = [], {}, []
+        self.search, self.thumbs = list(search), thumbs or {}
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -131,6 +230,13 @@ class FakeImmich:
                 self.wfile.write(body)
 
             def do_GET(self):
+                if '/thumbnail' in self.path:
+                    body = outer.thumbs[self.path.split('/')[3]]
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 self.reply({'name': 'tester'} if self.path == '/api/users/me' else [])
 
             def do_POST(self):
@@ -144,6 +250,13 @@ class FakeImmich:
                     name = json.loads(body)['albumName']
                     outer.albums[name] = []
                     self.reply({'id': name})
+                elif self.path == '/api/search/metadata':
+                    vis = json.loads(body)['visibility']
+                    items = [a for a in outer.search if a['visibility'] == vis]
+                    self.reply({'assets': {'items': items, 'nextPage': None}})
+                else:
+                    outer.writes.append((self.path, json.loads(body)))
+                    self.reply({'id': 'stack1'})
 
             def do_PUT(self):
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
