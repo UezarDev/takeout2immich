@@ -141,7 +141,7 @@ The read-only run needs an API key with `asset.read` (and `asset.view` for `--ve
 - **Locked Folder:** you need your Immich PIN code to see those items. Set one under *Account Settings*.
   Immich keeps locked items out of albums, so takeout2immich does too.
 - **Duplicates** in `prep` means byte-identical files. A re-compressed, resized or edited copy of the same
-  photo counts as a different file. Run `dupes` (below) after the upload to find those, or use Immich's own
+  photo counts as a different file. Run `dupes` (step 4 above) after the upload to find those, or use Immich's own
   *Utilities → Duplicates* view, which needs machine learning (smart search) turned on.
 - **Storage quota:** check that the account's quota fits the total that `status` prints before you upload.
 - **Privacy:** the API key is passed to `curl` through stdin, so it never appears in the process list.
